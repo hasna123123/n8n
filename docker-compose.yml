@@ -1,0 +1,18 @@
+# Environnement n8n reproductible : docker compose up -d   puis ouvrir http://localhost:5678
+# Conseil : remplacez « latest » par la version exacte testée (voir README, section Environnement).
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: n8n-qcm
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Africa/Casablanca
+      - TZ=Africa/Casablanca
+      # Si n8n n'est pas utilisé sur localhost (ex. serveur), indiquez son URL publique :
+      # - WEBHOOK_URL=https://votre-domaine.exemple/
+    volumes:
+      - n8n_data:/home/node/.n8n
+volumes:
+  n8n_data:

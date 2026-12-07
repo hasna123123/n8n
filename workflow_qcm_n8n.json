@@ -1,0 +1,757 @@
+{
+  "name": "QCM automatique à partir d'un cours (Gemini)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Générateur de QCM à partir d'un cours",
+        "formDescription": "Déposez votre cours (PDF avec texte sélectionnable). Les QCM seront générés par IA puis soumis à votre relecture.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Cours (PDF)",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "02d98102-50bd-56b1-8530-e31d08013c9d",
+      "name": "Formulaire — dépôt du cours",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "fa12ab9a-965f-5cda-aae4-980081ee89f7"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "={{ Object.keys($binary)[0] }}",
+        "options": {}
+      },
+      "id": "c33dc38f-7834-512c-b4e6-35a41fc2542a",
+      "name": "Extraire le texte du PDF",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c8211a3f-f6b9-5a8f-9279-4375a9899fc7",
+              "name": "modele",
+              "value": "gemini-3.8-flash",
+              "type": "string"
+            },
+            {
+              "id": "9d1c9f6b-cdb0-5730-839c-ec37ebac6506",
+              "name": "modeleSecours",
+              "value": "gemini-2.5-flash",
+              "type": "string"
+            },
+            {
+              "id": "dea447a9-b905-54d5-8d5f-5cedf0e48ad4",
+              "name": "qcmParChunk",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "123d62a6-ea01-59f1-8e2f-597616554b5c",
+              "name": "maxChunks",
+              "value": 6,
+              "type": "number"
+            },
+            {
+              "id": "d157038d-4fa8-5888-8375-9f11cdc6d7a6",
+              "name": "minCaracteres",
+              "value": 200,
+              "type": "number"
+            },
+            {
+              "id": "a7aa9093-9327-52b0-83ea-579aa6d101fa",
+              "name": "sectionsExclues",
+              "value": "CADRAGE,C2PCT",
+              "type": "string"
+            },
+            {
+              "id": "625a4f46-e1af-5578-87c9-6d356012ddb5",
+              "name": "titreQuiz",
+              "value": "QCM — IA générative textuelle",
+              "type": "string"
+            },
+            {
+              "id": "52bf9e52-3e7a-5ed5-8f92-688a48b4011b",
+              "name": "telegramActif",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "21d0b5a3-8982-57a2-b875-51c323ea0765",
+              "name": "telegramChatId",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "668597d8-ddc6-5ee7-9fe7-19f70985a527",
+      "name": "Configuration",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Nœud « Découper le cours » : nettoyage + découpage en extraits exploitables (règles, sans IA)\nconst cfg = $('Configuration').first().json;\nconst brut = String($input.first().json.text ?? '');\nif (brut.trim().length < 50) {\n  throw new Error(\"Aucun texte extrait : le PDF est probablement scanné (l'OCR n'est pas géré par ce workflow).\");\n}\nconst cle = (s) => s.toLowerCase().replace(/\\d+/g, '#').replace(/\\s+/g, ' ').trim();\nconst RE_SECTION = /^\\s*\\d{2}\\s*[•·]\\s*(\\S.*)$/;\n\n// 1) découpage en blocs : pages (saut de page) > sections numérotées « 05 • TITRE » > blocs de ~1800 caractères\nlet blocs;\nif (brut.includes('\\f')) {\n  blocs = brut.split('\\f').map((t, i) => ({ t, page: i + 1 })).filter((b) => b.t.trim());\n} else if (/^\\s*\\d{2}\\s*[•·]\\s*\\S/m.test(brut)) {\n  blocs = brut.split(/\\n(?=\\s*\\d{2}\\s*[•·]\\s*\\S)/).map((t) => ({ t, page: null })).filter((b) => b.t.trim());\n} else {\n  blocs = []; let cur = '';\n  for (const p of brut.split(/\\n{2,}/)) {\n    if ((cur + p).length > 1800 && cur) { blocs.push({ t: cur, page: null }); cur = ''; }\n    cur += p + '\\n\\n';\n  }\n  if (cur.trim()) blocs.push({ t: cur, page: null });\n}\n\n// 2) bruit : lignes (chiffres ignorés) répétées dans >= 40 % des blocs = en-têtes / pieds de page\nconst freq = new Map();\nfor (const b of blocs) {\n  for (const l of new Set(b.t.split('\\n').map(cle).filter(Boolean))) freq.set(l, (freq.get(l) || 0) + 1);\n}\nconst seuil = Math.max(3, Math.ceil(blocs.length * 0.4));\nconst bruit = new Set(blocs.length >= 5 ? [...freq].filter(([l, n]) => n >= seuil && l.length <= 120).map(([l]) => l) : []);\n\n// 3) extraits exploitables\nconst exclues = String(cfg.sectionsExclues || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);\nconst prep = blocs.map((b, i) => {\n  const lignes = b.t.split('\\n').map((x) => x.trim()).filter((x) => x && !bruit.has(cle(x)));\n  const m = lignes[0] && lignes[0].match(RE_SECTION);\n  return { i, page: b.page, lignes, texte: lignes.join('\\n'), titre: m ? m[1].trim() : null };\n});\nconst docAvecSections = prep.some((p) => p.titre);\nlet extraits = prep\n  .map((p) => ({\n    id: 'p' + String(p.page ?? p.i + 1).padStart(2, '0'),\n    page: p.page,\n    section: p.titre || (p.lignes[0] && p.lignes[0].length <= 80 ? p.lignes[0] : 'Partie ' + (p.i + 1)),\n    texte: p.texte,\n    ok: p.texte.length >= Number(cfg.minCaracteres || 200) && (p.titre || !docAvecSections),\n  }))\n  .filter((e) => e.ok && !exclues.includes(e.section.toUpperCase()));\nconst max = Number(cfg.maxChunks || 0);\nif (max > 0) extraits = extraits.slice(0, max);\nif (!extraits.length) throw new Error(\"Aucun extrait exploitable (vérifiez minCaracteres et sectionsExclues).\");\nreturn extraits.map(({ ok, ...json }) => ({ json }));\n"
+      },
+      "id": "0c1d52c9-cafd-5ace-a4d4-89166796a123",
+      "name": "Découper le cours",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "cdf7e623-c2f1-5ffc-a290-b8181620adbf",
+      "name": "Boucle sur les extraits",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Nœud « Préparer la requête Gemini » (une exécution par extrait)\nconst cfg = $('Configuration').first().json;\nconst c = $json;\nconst SYSTEM = `Tu es un enseignant d'informatique expert en évaluation pédagogique.\nTu rédiges des QCM à partir d'un extrait de cours, en français.\n\nRÈGLES STRICTES :\n- Utilise UNIQUEMENT les informations de l'extrait fourni. N'invente rien.\n- Chaque QCM a exactement 4 options et UNE seule bonne réponse.\n- Chaque distracteur est une affirmation FAUSSE mais crédible, fondée sur une vraie confusion entre deux notions du cours, un énoncé inversé ou une condition erronée. Jamais hors sujet.\n- Les 4 options ont une longueur et un style similaires ; la bonne réponse n'est jamais la plus longue. Pas de \"toutes les réponses ci-dessus\" ni \"aucune de ces réponses\".\n- Teste la compréhension (comparer, distinguer, choisir une méthode dans une situation), pas la recopie d'une phrase. Ne pose pas de question sur le plan du cours ni sur les consignes.\n- Varie la position de la bonne réponse (index_bonne_reponse vaut 0, 1, 2 ou 3).\n- 'extrait_source' = une phrase copiée MOT POUR MOT de l'extrait qui justifie la réponse.\n- 'explication' = 1 à 2 phrases expliquant pourquoi la bonne réponse est correcte.\n- 'difficulte' vaut facile, moyen ou difficile. 'niveau_bloom' vaut memoriser, comprendre ou appliquer.`;\nconst lieu = c.page ? ` (page ${c.page})` : '';\nconst prompt = `Section du cours : ${c.section}${lieu}\\n\\nEXTRAIT DU COURS :\\n\"\"\"\\n${c.texte}\\n\"\"\"\\n\\nGénère ${Number(cfg.qcmParChunk || 2)} QCM sur cet extrait.`;\nconst S = { type: 'STRING' };\nconst body = {\n  system_instruction: { parts: [{ text: SYSTEM }] },\n  contents: [{ role: 'user', parts: [{ text: prompt }] }],\n  generationConfig: {\n    temperature: 0.4,\n    responseMimeType: 'application/json',\n    responseSchema: {\n      type: 'OBJECT',\n      properties: { questions: { type: 'ARRAY', items: { type: 'OBJECT',\n        properties: { question: S, options: { type: 'ARRAY', items: S }, index_bonne_reponse: { type: 'INTEGER' },\n          explication: S, extrait_source: S, difficulte: S, niveau_bloom: S },\n        required: ['question', 'options', 'index_bonne_reponse', 'explication', 'extrait_source', 'difficulte', 'niveau_bloom'] } } },\n      required: ['questions'],\n    },\n  },\n};\nreturn { json: { chunk: c, body, modele: cfg.modele, modeleSecours: cfg.modeleSecours } };\n"
+      },
+      "id": "718ee9a9-5b18-51fb-9c7f-c514991ec75d",
+      "name": "Préparer la requête Gemini",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://generativelanguage.googleapis.com/v1beta/models/' + $json.modele + ':generateContent' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "39ba9509-5027-5342-a407-feafa2f407d7",
+      "name": "Gemini — modèle principal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        520
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REMPLACER_GEMINI",
+          "name": "Gemini API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://generativelanguage.googleapis.com/v1beta/models/' + $('Préparer la requête Gemini').item.json.modeleSecours + ':generateContent' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Préparer la requête Gemini').item.json.body) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "16386cff-6847-54d6-aca0-d959986a732a",
+      "name": "Gemini — modèle de secours",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        740
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REMPLACER_GEMINI",
+          "name": "Gemini API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Nœud « Valider les QCM » : lecture de la réponse Gemini + contrôles automatiques (règles, sans IA)\nconst src = $('Préparer la requête Gemini').item.json;\nconst chunk = src.chunk;\nconst r = $json;\nconst norm = (s) => String(s ?? '').toLowerCase().replace(/’/g, \"'\").replace(/[^\\p{L}\\p{N}\\s]/gu, ' ').replace(/\\s+/g, ' ').trim();\nconst mots = norm(chunk.texte).split(' ');\nconst texteN = mots.join(' ');\nfunction etatExtrait(e) {\n  const m = norm(e).split(' ').filter(Boolean);\n  if (!m.length) return 'absent';\n  if (texteN.includes(m.join(' '))) return 'exact';\n  let best = 0; const prev = new Array(mots.length + 1).fill(0);   // plus longue suite de mots communs\n  for (let i = 1; i <= m.length; i++) {\n    let diag = 0;\n    for (let j = 1; j <= mots.length; j++) {\n      const tmp = prev[j]; prev[j] = m[i - 1] === mots[j - 1] ? diag + 1 : 0; if (prev[j] > best) best = prev[j]; diag = tmp;\n    }\n  }\n  return best / m.length >= 0.85 ? 'approx' : 'absent';\n}\nlet brutes = []; let erreurApi = null;\ntry {\n  const txt = r.candidates[0].content.parts.map((p) => p.text || '').join('');\n  brutes = JSON.parse(txt.replace(/```json|```/g, '').trim()).questions || [];\n} catch (e) {\n  erreurApi = r.error ? String(r.error.message || JSON.stringify(r.error)).slice(0, 200) : 'Réponse inexploitable : ' + e.message;\n}\nconst qcms = brutes.map((q) => {\n  const erreurs = []; const alertes = [];\n  const o = Array.isArray(q.options) ? q.options.map(String) : [];\n  const idx = q.index_bonne_reponse;\n  if (o.length !== 4) erreurs.push(o.length + ' options au lieu de 4');\n  if (!Number.isInteger(idx) || idx < 0 || idx >= o.length) erreurs.push('index de bonne réponse invalide');\n  if (o.some((x) => !x.trim())) erreurs.push('option vide');\n  if (new Set(o.map(norm)).size !== o.length) erreurs.push('options en double');\n  if (!String(q.question || '').trim().endsWith('?')) alertes.push('la question ne se termine pas par « ? »');\n  const ex = etatExtrait(q.extrait_source);\n  if (ex === 'absent') erreurs.push('extrait source introuvable dans le cours (hallucination probable)');\n  else if (ex === 'approx') alertes.push('extrait source seulement approximatif');\n  if (o.length === 4 && Number.isInteger(idx) && idx >= 0 && idx < 4) {\n    const autres = o.filter((_, i) => i !== idx).map((x) => x.length);\n    if (o[idx].length > Math.max(...autres) && o[idx].length > 1.3 * (autres.reduce((a, b) => a + b, 0) / 3))\n      alertes.push('la bonne réponse est nettement la plus longue (indice pour les étudiants)');\n  }\n  if (o.some((x) => /toutes les (réponses|options)|aucune? de ces/i.test(x))) alertes.push('option du type « toutes/aucune de ces réponses »');\n  return { question: q.question, options: o, index_bonne_reponse: idx, explication: q.explication, extrait_source: q.extrait_source,\n    difficulte: q.difficulte, niveau_bloom: q.niveau_bloom, chunk_id: chunk.id, page: chunk.page, section: chunk.section,\n    erreurs, alertes, statut: erreurs.length ? 'rejete' : alertes.length ? 'a_verifier' : 'valide' };\n});\nreturn { json: { chunk_id: chunk.id, section: chunk.section, page: chunk.page, statut_api: erreurApi ? 'echec' : 'ok',\n  erreur_api: erreurApi, modele_utilise: r.modelVersion || null, qcms } };\n"
+      },
+      "id": "77dbdfe8-2c0b-55cd-b86a-3e33a7516733",
+      "name": "Valider les QCM",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 4,
+        "unit": "seconds"
+      },
+      "id": "7d0b3876-049f-540b-a402-8ee62de7ae54",
+      "name": "Attendre 4 s (quota gratuit)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        520
+      ],
+      "webhookId": "3a01c950-172a-5e3b-bd44-8290ff630ff6"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Nœud « Préparer la relecture » : regroupe les QCM de tous les extraits + page HTML de relecture\nconst esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst L = 'ABCD';\nconst qcms = []; const echecs = [];\nfor (const it of $input.all()) {\n  if (it.json.statut_api === 'echec') echecs.push(`${it.json.chunk_id} (${it.json.erreur_api})`);\n  for (const q of it.json.qcms || []) qcms.push({ ...q, n: qcms.length + 1 });\n}\nconst stats = {\n  generes: qcms.length,\n  valides: qcms.filter((q) => q.statut === 'valide').length,\n  a_verifier: qcms.filter((q) => q.statut === 'a_verifier').length,\n  rejetes_auto: qcms.filter((q) => q.statut === 'rejete').length,\n  extraits_en_echec: echecs.length,\n};\nconst couleur = { valide: '#047857', a_verifier: '#B45309', rejete: '#B91C1C' };\nconst libelle = { valide: 'validation auto : OK', a_verifier: 'à vérifier', rejete: 'rejeté automatiquement' };\nconst cartes = qcms.map((q) => {\n  const opts = q.options.map((o, k) => `<div style=\"margin:3px 0;padding:6px 10px;border-radius:8px;border:1px solid ${k === q.index_bonne_reponse ? '#10B981' : '#E5E7EB'};background:${k === q.index_bonne_reponse ? '#ECFDF5' : '#FAFAFB'}\"><b>${L[k] || '?'})</b> ${esc(o)}${k === q.index_bonne_reponse ? ' <b style=\"color:#047857\">✓</b>' : ''}</div>`).join('');\n  const al = [...q.erreurs, ...q.alertes].map((a) => `<div style=\"color:#92400E;font-size:12px\">⚠ ${esc(a)}</div>`).join('');\n  return `<div style=\"border:1px solid #E5E7EB;border-radius:12px;padding:12px 14px;margin:10px 0;background:#fff\">\n<div style=\"font-size:12px;color:#6B7280\">Question ${q.n} · ${esc(q.section)}${q.page ? ' · page ' + esc(q.page) : ''} · <span style=\"color:${couleur[q.statut]};font-weight:600\">${libelle[q.statut]}</span></div>\n<div style=\"font-weight:700;margin:6px 0\">${esc(q.question)}</div>${opts}\n<div style=\"font-size:13px;margin-top:6px\"><i>${esc(q.explication)}</i></div>\n<div style=\"font-size:12px;color:#4B5563;margin-top:4px;border-left:3px solid #4F46E5;padding-left:8px\">Extrait du cours : ${esc(q.extrait_source)}</div>${al}</div>`;\n}).join('');\nconst entete = `<p><b>${stats.generes}</b> QCM générés : ${stats.valides} valides, ${stats.a_verifier} à vérifier, ${stats.rejetes_auto} rejetés automatiquement.${echecs.length ? ' Extraits en échec : ' + esc(echecs.join(' ; ')) : ''}</p>`;\nreturn { json: { qcms, stats, echecs, reviewHtml: entete + cartes } };\n"
+      },
+      "id": "91cd71c4-48fc-5b2d-a446-6b25d0293dca",
+      "name": "Préparer la relecture",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5bf79106-404b-5351-ab81-524a0479e167",
+              "leftValue": "={{ $('Configuration').first().json.telegramActif }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c313aab4-7e75-5475-b628-b2c507204700",
+      "name": "Telegram actif ? (1)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Configuration').first().json.telegramChatId }}",
+        "text": "=📚 {{ $('Préparer la relecture').first().json.stats.generes }} QCM générés ({{ $('Préparer la relecture').first().json.stats.valides }} valides, {{ $('Préparer la relecture').first().json.stats.a_verifier }} à vérifier). Relisez-les ici : {{ $execution.resumeFormUrl }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "ac8fe96b-2e7f-5bb9-bb7d-3c51d1711ad4",
+      "name": "Telegram — lien de relecture",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        20
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REMPLACER_TELEGRAM",
+          "name": "Telegram Bot QCM"
+        }
+      },
+      "webhookId": "ebb20789-712f-5386-933a-f3386d46a48b"
+    },
+    {
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Relecture des QCM",
+        "formDescription": "Lisez les questions ci-dessous. Indiquez uniquement les numéros à REJETER (laissez vide pour tout garder).",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Aperçu",
+              "elementName": "apercu",
+              "fieldType": "html",
+              "html": "={{ $('Préparer la relecture').first().json.reviewHtml }}"
+            },
+            {
+              "fieldLabel": "Numéros à rejeter",
+              "fieldType": "text",
+              "placeholder": "ex. 2, 5, 9",
+              "requiredField": false
+            }
+          ]
+        },
+        "options": {
+          "formSubmittedText": "Merci ! Les exports sont en cours de génération."
+        }
+      },
+      "id": "56a0c913-45ab-53f9-9ba2-e8d96895ee6a",
+      "name": "Relecture humaine (formulaire)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        100
+      ],
+      "webhookId": "ad028712-f018-5dc5-9493-c97c2d7fbec1"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Nœud « Générer les exports » : applique les décisions humaines puis fabrique les fichiers\nconst base = $('Préparer la relecture').first().json;\nconst form = $input.first().json || {};\nconst cle = Object.keys(form).find((k) => /rejet/i.test(k));\nconst rejetes = new Set(String(cle ? form[cle] : '').split(/[^0-9]+/).filter(Boolean).map(Number));\nconst cfg = $('Configuration').first().json;\nconst titre = String(cfg.titreQuiz || 'QCM');\nconst q = base.qcms.filter((x) => x.statut !== 'rejete' && !rejetes.has(x.n));\nif (!q.length) throw new Error('Aucune question retenue : rien à exporter.');\nconst L = 'ABCD';\n\nconst gE = (t) => String(t).replace(/[\\\\~=#{}:]/g, (c) => '\\\\' + c);\nconst gift = q.map((x, n) => `::Q${n + 1}${x.page ? ' (p.' + x.page + ')' : ''}::${gE(x.question)} {\\n` +\n  x.options.map((o, k) => (k === x.index_bonne_reponse ? '=' : '~') + gE(o)).join('\\n') + `\\n####${gE(x.explication)}\\n}`).join('\\n\\n') + '\\n';\nconst cell = (v) => '\"' + String(v ?? '').replace(/\"/g, '\"\"') + '\"';\nconst csv = '\\uFEFF' + ['n', 'question', 'A', 'B', 'C', 'D', 'bonne_reponse', 'explication', 'page', 'section', 'difficulte', 'niveau_bloom'].join(';') + '\\r\\n' +\n  q.map((x, n) => [n + 1, x.question, ...x.options, L[x.index_bonne_reponse], x.explication, x.page ?? '', x.section, x.difficulte, x.niveau_bloom].map(cell).join(';')).join('\\r\\n');\nconst md = `# ${titre}\\n\\n` + q.map((x, n) => `## Question ${n + 1}\\n\\n${x.question}\\n\\n` + x.options.map((o, k) => `- **${L[k]})** ${o}`).join('\\n') +\n  `\\n\\n**Bonne réponse : ${L[x.index_bonne_reponse]}**  \\n*${x.explication}*  \\nSource : ${x.page ? 'page ' + x.page + ' — ' : ''}${x.section}\\n`).join('\\n');\nconst json = JSON.stringify(q, null, 2);\nconst data = JSON.stringify(q.map((x) => ({ question: x.question, options: x.options, bonne: x.index_bonne_reponse, explication: x.explication, page: x.page ?? '', section: x.section })))\n  .replace(/</g, '\\\\u003c');\nconst esc = (s) => String(s).replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst html = `<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${esc(titre)}</title>\n<style>:root{--bg:#F5F6FA;--card:#fff;--tx:#111827;--mu:#6B7280;--bd:#E5E7EB;--pr:#4F46E5;--ok:#10B981;--okbg:#ECFDF5;--ko:#EF4444;--kobg:#FEF2F2}\n@media (prefers-color-scheme:dark){:root{--bg:#0F172A;--card:#1E293B;--tx:#F1F5F9;--mu:#94A3B8;--bd:#334155;--okbg:#064E3B;--kobg:#7F1D1D}}\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif;background:var(--bg);color:var(--tx)}.wrap{max-width:760px;margin:0 auto;padding:24px 16px 60px}\nheader{background:linear-gradient(135deg,#4F46E5,#7C3AED);color:#fff;border-radius:18px;padding:22px 26px;margin-bottom:18px}header h1{margin:0 0 4px;font-size:1.5rem}header p{margin:0;opacity:.85}\n.bar{height:8px;background:var(--bd);border-radius:99px;overflow:hidden;margin:6px 0 16px}.bar i{display:block;height:100%;background:var(--pr);width:0;transition:width .3s}\n.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px}.meta{color:var(--mu);font-size:.82rem;margin-bottom:8px}.q{font-size:1.15rem;font-weight:650;margin:0 0 16px}\n.opt{display:flex;gap:12px;width:100%;text-align:left;background:var(--card);color:var(--tx);border:1.5px solid var(--bd);border-radius:12px;padding:12px 14px;margin:8px 0;font:inherit;cursor:pointer}\n.opt b{flex:0 0 28px;height:28px;border-radius:50%;background:var(--bd);display:grid;place-items:center;font-size:.85rem}.opt.ok{border-color:var(--ok);background:var(--okbg)}.opt.ok b{background:var(--ok);color:#fff}\n.opt.ko{border-color:var(--ko);background:var(--kobg)}.opt.ko b{background:var(--ko);color:#fff}.fb{margin-top:14px;padding:12px 14px;border-left:4px solid var(--pr);background:var(--bg);border-radius:8px;display:none}\n.btn{margin-top:16px;background:var(--pr);color:#fff;border:0;border-radius:10px;padding:11px 22px;font:inherit;font-weight:600;cursor:pointer;display:none}.score{font-size:3rem;font-weight:800;color:var(--pr)}</style></head>\n<body><div class=\"wrap\"><header><h1>${esc(titre)}</h1><p>${q.length} questions · une seule bonne réponse · correction immédiate</p></header><div class=\"bar\"><i id=\"pb\"></i></div><div class=\"card\" id=\"main\"></div></div>\n<script>const Q=${data};let i=0,score=0,rep=[];const L=\"ABCD\",main=document.getElementById(\"main\"),pb=document.getElementById(\"pb\");\nconst esc=s=>String(s).replace(/[&<>\"']/g,c=>({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\",\"'\":\"&#39;\"}[c]));\nfunction show(){pb.style.width=(i/Q.length*100)+\"%\";if(i>=Q.length)return end();const q=Q[i];\nmain.innerHTML='<div class=\"meta\">Question '+(i+1)+' / '+Q.length+' · '+esc(q.section)+'</div><p class=\"q\">'+esc(q.question)+'</p>'+q.options.map((o,k)=>'<button class=\"opt\" data-k=\"'+k+'\"><b>'+L[k]+'</b><span>'+esc(o)+'</span></button>').join(\"\")+'<div class=\"fb\" id=\"fb\"></div><button class=\"btn\" id=\"nx\">'+(i==Q.length-1?\"Voir le résultat\":\"Question suivante\")+'</button>';\nmain.querySelectorAll(\".opt\").forEach(b=>b.onclick=()=>pick(+b.dataset.k));}\nfunction pick(k){const q=Q[i],ok=k===q.bonne;if(ok)score++;rep.push(ok);main.querySelectorAll(\".opt\").forEach((b,j)=>{b.disabled=true;if(j===q.bonne)b.classList.add(\"ok\");else if(j===k)b.classList.add(\"ko\");});\nconst fb=document.getElementById(\"fb\");fb.style.display=\"block\";fb.innerHTML=\"<b>\"+(ok?\"Bonne réponse !\":\"Réponse : \"+L[q.bonne])+\"</b><br>\"+esc(q.explication)+(q.page?\"<br><span style='color:var(--mu)'>Cours, page \"+esc(q.page)+\"</span>\":\"\");\nconst nx=document.getElementById(\"nx\");nx.style.display=\"inline-block\";nx.onclick=()=>{i++;show();};}\nfunction end(){pb.style.width=\"100%\";main.innerHTML='<div class=\"meta\">Résultat</div><div class=\"score\">'+score+' / '+Q.length+'</div><p>'+Math.round(score/Q.length*100)+' % de bonnes réponses.</p><button class=\"btn\" style=\"display:inline-block\" onclick=\"i=0;score=0;rep=[];show()\">Recommencer</button>';}\nshow();</script></body></html>`;\n\nconst slug = titre.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'qcm';\nconst fichiers = [\n  ['Moodle (GIFT)', slug + '.gift', 'text/plain', gift],\n  ['CSV (Excel)', slug + '.csv', 'text/csv', csv],\n  ['Quiz interactif (HTML)', slug + '.html', 'text/html', html],\n  ['Markdown', slug + '.md', 'text/markdown', md],\n  ['JSON', slug + '.json', 'application/json', json],\n];\nconst out = [];\nfor (const [label, nom, mime, contenu] of fichiers) {\n  const bin = await this.helpers.prepareBinaryData(Buffer.from(contenu, 'utf8'), nom, mime);\n  out.push({ json: { fichier: nom, nb_questions: q.length, rejetes_par_humain: [...rejetes].join(', '), legende: `${label} — ${q.length} QCM` }, binary: { data: bin } });\n}\nreturn out;\n"
+      },
+      "id": "d537cb9e-43d9-54c5-93a6-2736a496149a",
+      "name": "Générer les exports",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0cdc12be-7302-517b-98c9-0cc9da3b48f5",
+              "leftValue": "={{ $('Configuration').first().json.telegramActif }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "154ac28c-290e-58fe-a006-cc93982ce9ac",
+      "name": "Telegram actif ? (2)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendDocument",
+        "chatId": "={{ $('Configuration').first().json.telegramChatId }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "additionalFields": {
+          "caption": "={{ $json.legende }}"
+        }
+      },
+      "id": "88065b19-3a82-5734-8ab0-eca405cadc56",
+      "name": "Telegram — envoyer les fichiers",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2420,
+        20
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REMPLACER_TELEGRAM",
+          "name": "Telegram Bot QCM"
+        }
+      },
+      "webhookId": "714bdb80-b2b0-5659-87da-d3aff9448d73"
+    },
+    {
+      "parameters": {},
+      "id": "3af4bcba-c034-562f-966b-e36912a5e473",
+      "name": "Résultat — fichiers prêts",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2640,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ① Déclencheur\nFormulaire web : dépôt du PDF.\n**Données :** fichier binaire PDF",
+        "height": 260,
+        "width": 280,
+        "color": 4
+      },
+      "id": "f1b37d08-ca59-5942-a0d3-e0021147cf42",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ② Traitement (règles, sans IA)\nExtraction du texte, variables de configuration, nettoyage et découpage en extraits.\n**Données :** texte → extraits {id, page, section, texte}",
+        "height": 260,
+        "width": 760,
+        "color": 7
+      },
+      "id": "bc3f7b6a-041f-5fe2-8d6d-6696e18fa8ab",
+      "name": "Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        260,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ③ IA générative\nBoucle : 1 extrait → Gemini (JSON structuré) → validation par règles. Réessais + modèle de secours.\n**Données :** extrait → QCM {question, options, bonne réponse, extrait source…}",
+        "height": 470,
+        "width": 880,
+        "color": 5
+      },
+      "id": "9180e31a-b437-5b6c-8e12-c7bf9fa11bbd",
+      "name": "Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1060,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ④ Humain dans la boucle\nFormulaire de relecture : l'enseignant rejette les QCM douteux.\n**Données :** QCM + statuts → numéros à rejeter",
+        "height": 330,
+        "width": 900,
+        "color": 3
+      },
+      "id": "164e5ccd-dcff-5bdd-98ed-0abf69008d57",
+      "name": "Note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1060,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ⑤ Intégration externe + ⑥ Résultat\nTelegram (optionnel) : lien de relecture et fichiers. Résultat : GIFT, CSV, HTML, Markdown, JSON.",
+        "height": 330,
+        "width": 820,
+        "color": 6
+      },
+      "id": "a5dc77cb-83da-54b0-bc3f-cae1f42f99cd",
+      "name": "Note 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1960,
+        -80
+      ]
+    }
+  ],
+  "connections": {
+    "Formulaire — dépôt du cours": {
+      "main": [
+        [
+          {
+            "node": "Extraire le texte du PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraire le texte du PDF": {
+      "main": [
+        [
+          {
+            "node": "Configuration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuration": {
+      "main": [
+        [
+          {
+            "node": "Découper le cours",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Découper le cours": {
+      "main": [
+        [
+          {
+            "node": "Boucle sur les extraits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Boucle sur les extraits": {
+      "main": [
+        [
+          {
+            "node": "Préparer la relecture",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Préparer la requête Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Préparer la requête Gemini": {
+      "main": [
+        [
+          {
+            "node": "Gemini — modèle principal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini — modèle principal": {
+      "main": [
+        [
+          {
+            "node": "Valider les QCM",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini — modèle de secours",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini — modèle de secours": {
+      "main": [
+        [
+          {
+            "node": "Valider les QCM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valider les QCM": {
+      "main": [
+        [
+          {
+            "node": "Attendre 4 s (quota gratuit)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attendre 4 s (quota gratuit)": {
+      "main": [
+        [
+          {
+            "node": "Boucle sur les extraits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Préparer la relecture": {
+      "main": [
+        [
+          {
+            "node": "Telegram actif ? (1)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram actif ? (1)": {
+      "main": [
+        [
+          {
+            "node": "Telegram — lien de relecture",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Relecture humaine (formulaire)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram — lien de relecture": {
+      "main": [
+        [
+          {
+            "node": "Relecture humaine (formulaire)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Relecture humaine (formulaire)": {
+      "main": [
+        [
+          {
+            "node": "Générer les exports",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Générer les exports": {
+      "main": [
+        [
+          {
+            "node": "Telegram actif ? (2)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram actif ? (2)": {
+      "main": [
+        [
+          {
+            "node": "Telegram — envoyer les fichiers",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Résultat — fichiers prêts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram — envoyer les fichiers": {
+      "main": [
+        [
+          {
+            "node": "Résultat — fichiers prêts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "versionId": "f2201d35-dce9-53ef-9ee4-b9a94ff42209",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
